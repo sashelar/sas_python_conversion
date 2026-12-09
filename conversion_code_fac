@@ -167,3 +167,132 @@ if __name__ == "__main__":
     # DataFrameComparator(spark, sas_sdf, py_sdf, key_columns=["ROW_KEY"],
     #                     df1_name=f"SAS_{asset_class}", df2_name=f"PY_{asset_class}",
     #                     numeric_precision=4).compare()
+
+
+
+
+-----------------------------------------
+"""
+fac_keys.py
+
+Builds ROW_KEY on Spark DataFrames so DataFrameComparator can join SAS against
+PySpark 1:1, for the three Prophet asset tables.
+
+Paste into a Synapse notebook cell, or import it. No .fac parsing here - use it
+on DataFrames you already have.
+
+What it does per asset class:
+  BONDS      key = BOND_KEY + ASSET + POOL. Already unique, but the Python side
+             writes BOND_KEY as 'Fin_6418557.0' because Entry_life is a double,
+             so the suffix is stripped first - without that, nothing joins.
+  MORTGAGES  the file holds no loan identifier, so the key needs the balance:
+             LOAN_BAL_OS + ORIG_TERM_Y + REDEMP_MONTH + MORT_RATE_PC.
+  EQUITY     no identifier either: POOL + ASSET + I_EQUITY_FAV.
+
+Amounts in a key are rounded to 2 decimals on both sides, because SAS wrote 12
+characters (1023.8894709) and Python writes full double precision
+(1023.88947089...), which never joins. KEY_SEQ numbers the rows that are still
+identical (76 in mortgages, 53 in equity) after sorting on the value columns, so
+both sides number them the same way.
+"""
+
+from pyspark.sql import Window
+from pyspark.sql import functions as F
+
+KEYS = {
+    "BONDS": ["BOND_KEY", "ASSET", "POOL"],
+    "MORTGAGES": ["LOAN_BAL_OS", "ORIG_TERM_Y", "REDEMP_MONTH", "MORT_RATE_PC"],
+    "EQUITY": ["POOL", "ASSET", "I_EQUITY_FAV"],
+}
+
+# columns used only to order the rows inside a key group, never compared as key
+TIE_BREAK = {
+    "BONDS": [],
+    "MORTGAGES": ["LOAN_BAL_OS", "MORT_RATE_PC", "REDEMP_YEAR", "SCHPAY_CALC_YEAR"],
+    "EQUITY": ["I_EQUITY_MV", "I_EQUITY_FAV", "I_EQUITY_PURCH"],
+}
+
+SCALE = 2          # decimals kept for amounts that sit in a key
+NULL_MARKER = "~"
+
+
+def add_row_key(df, asset_class, out_column="ROW_KEY", sequence=True):
+    """Add ROW_KEY (and KEY_SEQ where needed). Run on the SAS side and the
+    PySpark side with the same arguments."""
+
+    key_columns = KEYS[asset_class]
+    missing = [c for c in key_columns if c not in df.columns]
+    if missing:
+        raise ValueError(f"{asset_class}: key columns not in the DataFrame: {missing}")
+
+    out = df
+
+    # 1. the float suffix on BOND_KEY
+    if "BOND_KEY" in out.columns:
+        out = out.withColumn("BOND_KEY", F.regexp_replace(F.col("BOND_KEY"), r"\.0$", ""))
+
+    # 2. one string per key column, numbers rounded so both sides agree
+    parts = []
+    for c in key_columns:
+        data_type = out.schema[c].dataType.simpleString()
+        if data_type in ("double", "float") or data_type.startswith("decimal"):
+            part = F.round(F.col(c), SCALE).cast("string")
+        elif data_type in ("int", "bigint", "smallint", "tinyint"):
+            part = F.col(c).cast("string")
+        else:
+            part = F.trim(F.col(c).cast("string"))
+        parts.append(F.coalesce(part, F.lit(NULL_MARKER)))
+
+    out = out.withColumn(out_column, F.concat_ws("|", *parts))
+
+    # 3. number the rows a key cannot separate
+    if sequence:
+        order_by = [c for c in TIE_BREAK[asset_class] if c in out.columns]
+        if order_by:
+            window = (Window.partitionBy(out_column)
+                            .orderBy(*[F.col(c).asc_nulls_first() for c in order_by]))
+            out = out.withColumn("KEY_SEQ", F.row_number().over(window))
+            out = out.withColumn(out_column,
+                                 F.concat(F.col(out_column), F.lit("#"),
+                                          F.col("KEY_SEQ").cast("string")))
+    return out
+
+
+def check_row_key(df, label="dataframe", out_column="ROW_KEY", show=5):
+    """Report whether ROW_KEY identifies a row. Run on both sides before comparing."""
+    total = df.count()
+    distinct = df.select(out_column).distinct().count()
+    print(f"{label}: {total} rows, {distinct} distinct keys, {total - distinct} duplicate rows")
+    if total != distinct:
+        (df.groupBy(out_column).count().filter(F.col("count") > 1)
+           .orderBy(F.col("count").desc()).show(show, truncate=False))
+    return {"rows": total, "distinct_keys": distinct, "duplicate_rows": total - distinct}
+
+
+# ---------------------------------------------------------------------------
+# Usage in a Synapse notebook
+# ---------------------------------------------------------------------------
+# from dataframe_comparator_fast import DataFrameComparator
+#
+# for asset_class, sas_df, py_df in [
+#     ("BONDS",     sas_bonds,     py_bonds),
+#     ("EQUITY",    sas_equity,    py_equity),
+#     ("MORTGAGES", sas_mortgages, py_mortgages),
+# ]:
+#     a = add_row_key(sas_df, asset_class).drop("SEGMENT_NO")
+#     b = add_row_key(py_df,  asset_class).drop("SEGMENT_NO")
+#
+#     check_row_key(a, f"SAS_{asset_class}")
+#     check_row_key(b, f"PY_{asset_class}")
+#
+#     report = DataFrameComparator(
+#         spark, a, b,
+#         key_columns=["ROW_KEY"],
+#         df1_name=f"SAS_{asset_class}",
+#         df2_name=f"PY_{asset_class}",
+#         numeric_precision=2,
+#     ).compare()
+#     display_comparison_report_visual(report)
+#
+# SEGMENT_NO is dropped because it is a row number each side renumbers, so
+# leaving it in reports a 100% mismatch on that column.
