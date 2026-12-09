@@ -1,0 +1,32 @@
+# Read raw file
+# Get lines as list
+from pyspark.sql.functions import col
+def process_dcs_dataframes(raw_df):
+    lines = [r.value for r in raw_df.collect()]
+
+    # Extract header
+    header = lines[1].replace("!2,", "").split(",")
+
+    # Extract data rows
+    data = [
+        line.replace("*,", "").split(",")
+        for line in lines[2:]
+        if line.startswith("*")
+    ]
+
+    # Create dataframe
+    df = spark.createDataFrame(data, header)
+
+    string_cols = [
+        "RATINGCLASS",
+        "ECONOMY",
+        "EQUIT_NAME",
+        "NAME",
+    ]
+
+    numeric_cols = [c for c in df.columns if c not in string_cols]
+
+    for c in numeric_cols:
+        df = df.withColumn(c, col(c).cast("double"))
+
+    return df
