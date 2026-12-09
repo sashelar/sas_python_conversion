@@ -30,3 +30,453 @@ def process_dcs_dataframes(raw_df):
         df = df.withColumn(c, col(c).cast("double"))
 
     return df
+
+
+-------------------------------
+# =====================================================================================
+# 15_Assets_FAC_Tables - pipeline step 15
+# Invoked by the Runner through the control workbook (PROGRAM_ORDER). Communicates only
+# through ctx (read_lib / write_lib). Requires 00_Common, loaded via %%run below.
+# =====================================================================================
+# =====================================================================================
+# Step 15 — 15_Assets_FAC_Tables  (faithful rewrite)
+#
+# Builds the Prophet ALS .fac input tables from each ENT_C_A.DCS_* scenario dataset:
+#   - ASSETS_BONDS  (individual + grouped)
+#   - ASSETS_EQUITY (individual + grouped)
+#   - ASSETS_MORTGAGES = Policy Loans (individual + grouped)
+#   - ASSETS_EXCLUSION export
+# Reproduces the SAS %CreateFacTables macro logic and the .fac file structure
+# (title line, label header row, comma-delimited data rows with a leading '*'/'!2').
+# =====================================================================================
+import math as _math
+import datetime as _dt
+
+
+def _q(colname):
+    # SAS quote(trim(x)) -> value wrapped in double quotes
+    return F.concat(F.lit('"'), F.trim(F.col(colname).cast("string")), F.lit('"'))
+
+
+def _fac_value(v):
+    if v is None:
+        return "."  # SAS missing
+    if isinstance(v, float):
+        if _math.isnan(v):
+            return "."
+        if v == int(v):
+            return str(int(v))
+        return repr(v)
+    if isinstance(v, (_dt.date, _dt.datetime)):
+        return v.strftime("%d/%m/%Y")
+    return str(v)
+
+
+def _write_fac(df: DataFrame, ordered_cols, title: str, path: str) -> None:
+    """Serialize a dataframe to a Prophet ALS .fac file.
+    Layout: line1 = title; line2 = labels ('!2' then column names); rows = '*' then values.
+    Values are comma-delimited (SAS file delimiter=',').
+    """
+    pdf = df.select(*[c for c in ordered_cols if c in df.columns]).toPandas()
+    cols = list(pdf.columns)
+    lines = [title]
+    lines.append(",".join(["!2"] + cols))
+    for _, row in pdf.iterrows():
+        lines.append(",".join(["*"] + [_fac_value(row[c]) for c in cols]))
+    write_text_file("\r\n".join(lines) + "\r\n", path)
+
+
+def _import_repo_data() -> DataFrame:
+    base = f"{stg_location}/risk_engine/Output/DCS"
+    p1 = f"{base}/{thisrun_context_id}/{thisrun_entity_id}_DCS_Repo_{thisrun_reporting_date_num}.xlsx"
+    p2 = f"{base}/CALC_BASE/{thisrun_entity_id}_DCS_Repo_{thisrun_reporting_date_num}.xlsx"
+    try:
+        return _xl_read_fac(p1, "REPO")
+    except Exception:
+        try:
+            return _xl_read_fac(p2, "REPO")
+        except Exception:
+            return spark.createDataFrame([], "POOL_INDEX double, REPO_AMOUNT double")
+
+
+def _create_fac_tables(in_dcs: str, tab_descr: str, repo_overview: DataFrame):
+    # rd = ctx.reporting_date
+    rd = THISRUN_PERIOD_DATE
+    out_dir = f"{OUT_ENTITY_PATH}/23_calc_assets_fac"
+    exc_dir = f"{OUT_ENTITY_PATH}/22_calc_assets_exc"
+    # yyyyqq = ctx.reporting_date_yyyyqq
+    yyyyqq = thisrun_reporting_date_yyyyqq
+    # src = read_lib(ctx, "ENT_C_A", in_dcs)
+    src = spark.table(f"{in_dcs}")
+
+    if tab_descr == "BASE":
+        src.createOrReplaceTempView(f"ASSETS_src{thisrun_entity_id}_{tab_descr}_{yyyyqq}")
+
+
+    # ---- Step 5: split by Input_Data_Type ----
+    dcs_bonds = src.where(F.col("Input_Data_Type").isin("Bonds", "Mortgages"))
+    dcs_equit = src.where(F.col("Input_Data_Type").isin("Equity", "Property"))
+    dcs_mortg = src.where(F.col("Input_Data_Type").isin("Policy Loans"))
+    dcs_exclu = src.where(~F.col("Input_Data_Type").isin("Bonds", "Mortgages", "Equity", "Property", "Policy Loans"))
+    dcs_exclu = dcs_exclu.withColumn("EXCLUSION_FLAG", F.lit("Y")).withColumn("EXCLUSION_REASON", F.lit("Input Data Type"))
+
+    # date constants (reporting date based)
+    end_date = _dt.date(rd.year + 50, rd.month, rd.day)
+    shift = 0 if rd.month == 12 else rd.month
+    end_date_lit = F.lit(end_date.isoformat()).cast("date")
+    shift_end_date = F.add_months(end_date_lit, -shift)
+
+    # ===================== BONDS =====================
+    b = sh.add_row_number(dcs_bonds, "SEGMENT_NO")
+
+    b = b.withColumn(
+        "ASSET_TYPE",
+        F.when(F.col("Fixed_Floating") == "Fixed",
+               F.when(F.col("Bond_category_1") == "1 Government", F.lit(1)).otherwise(F.lit(22)))
+         .when(F.col("Fixed_Floating") == "Floating", F.lit(4)).otherwise(F.lit(-1)),
+    )
+    b = b.withColumn("SP_CODE", F.lit(1))
+
+    if tab_descr == "BASE":
+        b.createOrReplaceTempView(f"ASSETS_BONDS_ALL_{thisrun_entity_id}_{tab_descr}_{yyyyqq}")
+
+    
+    b = b.withColumn(
+        "CATEGORY",
+        F.when(F.col("Asset sub-type") == "DVV", F.lit(1))
+         .when((F.col("Asset sub-type") == "Elantis") & (F.col("Repo_financed") == "No"), F.lit(2))
+         .when((F.col("Asset sub-type") == "Elantis") & (F.col("Repo_financed") != "No"), F.lit(3))
+         .when(F.col("Asset sub-type") == "Govies Fixed Non-Repo", F.lit(5))
+         .when(F.col("Asset sub-type").isin("Govies Floating Non-Repo", "Corporate Floating Non-Repo"), F.lit(6))
+         .when(F.col("Asset sub-type") == "Govies Fixed Repo", F.lit(7))
+         .when(F.col("Asset sub-type") == "Corporate Fixed Repo", F.lit(8))
+         .when(F.col("Asset sub-type").isin("Govies Floating Repo", "Corporate Floating Repo"), F.lit(9))
+         .when(F.col("Asset sub-type") == "Corporate Fixed Non-Repo", F.lit(10))
+         .otherwise(F.lit(0)),
+    ).withColumn("POOL", F.col("Pool index")
+    ).withColumn(
+        "RATINGCLASS",
+        F.when(F.col("Rating") == "AAA", F.lit("AAA"))
+         .when(F.col("Rating").isin("AA", "AA1", "AA2", "AA3", "AA+", "AA-"), F.lit("AA"))
+         .when(F.col("Rating").isin("A", "A1", "A2", "A3", "A+", "A-"), F.lit("A"))
+         .when(F.col("Rating").isin("BBB", "BAA1", "BAA2", "BAA3", "BBB+", "BBB-"), F.lit("BBB"))
+         .when(F.col("Rating").isin("BB", "BA1", "BA2", "BA3", "BB+", "BB-"), F.lit("BB"))
+         .when(F.col("Rating").isin("B", "B1", "B2", "B3", "B+", "B-"), F.lit("B"))
+         .otherwise(F.lit("SIG")),
+    ).withColumn("ASSET", _q("Asset_name")
+        # date transforms
+    ).withColumn("SHIFT_ASSET_REDEMP_DATE", F.add_months(F.col("Asset_redemption_date"), -shift)
+    ).withColumn("_USE_REDEMP", F.col("SHIFT_ASSET_REDEMP_DATE") < shift_end_date
+    ).withColumn("REDEMP_YEAR", F.when(F.col("_USE_REDEMP"), F.year("SHIFT_ASSET_REDEMP_DATE")).otherwise(F.year(shift_end_date))
+    ).withColumn("REDEMP_MONTH", F.when(F.col("_USE_REDEMP"), F.month("SHIFT_ASSET_REDEMP_DATE")).otherwise(F.month(shift_end_date))
+    ).withColumn("REDEMP_DAY", F.when(F.col("_USE_REDEMP"), F.dayofmonth("SHIFT_ASSET_REDEMP_DATE")).otherwise(F.dayofmonth(shift_end_date))
+    ).withColumn("REDEMP_AMT", F.col("Quantity_Accounting") * F.col("Exchange_rate"))
+    is_float = F.col("Fixed_Floating") == "Floating"
+    b = b.withColumn("COUPON_AMT", F.when(is_float, F.lit(0)).otherwise((F.col("Next_coupon_value") / 100) * F.col("REDEMP_AMT"))
+    ).withColumn("AMORT_TYPE", F.when(is_float, F.lit(1)).otherwise(F.lit(3))
+    ).withColumn("MARGIN", F.when(is_float, F.col("MARGIN_BP") / 10000).otherwise(F.lit(0))
+    ).withColumn(
+        "COUPON_FREQ",
+        F.when(F.col("Coupon_frequency") == "Year", F.lit(1))
+         .when(F.col("Coupon_frequency").isin("Semester", "Semi-Annuall"), F.lit(2))
+         .when(F.col("Coupon_frequency") == "Quarter", F.lit(4))
+         .when(F.col("Coupon_frequency") == "Month", F.lit(4))
+         .otherwise(F.lit(99)),
+    )
+    b = b.withColumn("ASSET_SCALAR", F.lit(1)).withColumn("K", F.lit(1)).withColumn("P", F.lit(1)
+    ).withColumn("ECONOMY", F.lit("EUR")).withColumn("EQUIT_NAME", F.lit("EQUITY")
+    ).withColumn("DEF_PROB", F.lit(1)).withColumn("FACE_VALUE", F.lit(0)).withColumn("IL_ZCB_LAG", F.lit(0)).withColumn("DEFL_PRO_IND", F.lit(0)
+    ).withColumn("BOND_MV", F.col("Dirty_market_value") / F.col("Base_exchange_rate") * F.col("Exchange_rate")
+    ).withColumn("LAST_COUPON_RATE", F.col("Next_coupon_value") / 100
+    ).withColumn("IMPAIRMENT", F.abs(F.col("Impairment"))
+    ).withColumn("AMORT_RATE_PC", F.col("Purchase_yield_to_maturity")
+    ).withColumn("I_BOND_FAV", F.col("Clean_accounting_value") / F.col("Base_exchange_rate") * F.col("Exchange_rate")
+    ).withColumn("I_BOND_BSV", (F.col("Clean_accounting_value") + F.col("Accrued")) / F.col("Base_exchange_rate") * F.col("Exchange_rate")
+    ).withColumn("I_BOND_PURCH", F.col("I_BOND_BSV")
+    ).withColumn("SEG_COMPANY", _q("Company")).withColumn("SEG_AFFECTATION", _q("Affectation")
+    ).withColumn("IMMOB_PC", F.lit(100)).withColumn("IMMOB_NEW_PC", F.lit(100)).withColumn("AMORT_SL", F.lit(1)
+    ).withColumn("BOND_REPO_REDEMP_AMT", F.lit(0)
+    ).withColumn("REPO_MARGIN", F.when(F.col("Repo_financed") == "Yes", F.lit(0.0010)).otherwise(F.lit(0))
+    ).withColumn("CALIB_SPREAD_SL", F.when(F.col("Calibration_required") == "Yes", F.lit(1)).otherwise(F.lit(0))
+    ).withColumn("BOND_KEY", F.when(F.col("Mortgage_ind").isin("DVV", "ELANTIS"),
+                                       sh.catx("_", F.lit("Risk"), F.col("Entry_life")))
+                     .otherwise(sh.catx("_", F.lit("Fin"), F.col("Entry_life"))))
+    b = b.withColumn("REDEMP_TERM_M", F.floor(F.months_between(F.col("Asset_Redemption_Date"), F.lit(rd.isoformat()).cast("date"))))
+    b = b.withColumn("INIT_BV_USED", F.when(F.col("REDEMP_TERM_M") < 6, F.lit(0)).otherwise(F.lit(1)))
+    for s in range(1, 6):
+        b = b.withColumn(f"START_YR_STEP{s}", F.lit(0)).withColumn(f"END_YR_STEP{s}", F.lit(0)).withColumn(f"COUPON_AMT_STEP{s}", F.lit(0))
+    # exclusions (ASSETS_BONDS_IND_2)
+    excl_expr = (
+        F.when(F.col("Asset_redemption_date") <= F.lit(rd.isoformat()).cast("date"), F.lit("Asset Redemption Date"))
+         .when(F.col("Base_Exchange_Rate") == 0, F.lit("Base Exchange Rate"))
+         .when(F.col("Clean_accounting_value") <= 0.5, F.lit("Clean Accounting Value"))
+         .when(F.col("Dirty_market_value") <= 0.5, F.lit("Dirty Market Value"))
+    )
+    b2 = b.withColumn("EXCLUSION_REASON", excl_expr).withColumn(
+        "EXCLUSION_FLAG", F.when(F.col("EXCLUSION_REASON").isNotNull(), F.lit("Y")).otherwise(F.lit(""))
+    )
+
+    # PREP_REPO + repo amount join
+    prep_repo = b2.groupBy("POOL").agg(
+        F.sum(F.col("I_BOND_BSV") * (F.col("Repo_financed") == "Yes").cast("int")).alias("BOND_BSV_REPO_TOT")
+    )
+    ro = repo_overview
+    if "POOL_INDEX" in ro.columns:
+        ro = ro.select(F.col("POOL_INDEX").alias("_RO_POOL"), "REPO_AMOUNT")
+    else:
+        ro = spark.createDataFrame([], "_RO_POOL double, REPO_AMOUNT double")
+    
+    b3 = b2.join(prep_repo, "POOL", "left").join(ro, b2["POOL"] == F.col("_RO_POOL"), "left")
+    b4 = b3.where(F.col("EXCLUSION_FLAG") != "Y").withColumn(
+        "BOND_REPO_REDEMP_AMT",
+        sh.nz(F.col("I_BOND_BSV") * (F.col("Repo_financed") == "Yes").cast("int") * F.col("REPO_AMOUNT") / F.col("BOND_BSV_REPO_TOT")),
+    )
+
+    b4 = kill_plan(b4)
+    bonds_keep = ["SEGMENT_NO", "ASSET_TYPE", "SP_CODE", "CATEGORY", "POOL", "RATINGCLASS", "ASSET",
+                  "REDEMP_YEAR", "REDEMP_MONTH", "REDEMP_DAY", "COUPON_AMT", "REDEMP_AMT", "COUPON_FREQ",
+                  "ASSET_SCALAR", "K", "P", "ECONOMY", "EQUIT_NAME", "DEF_PROB", "FACE_VALUE", "IL_ZCB_LAG",
+                  "DEFL_PRO_IND", "BOND_MV", "LAST_COUPON_RATE", "Impairment", "AMORT_RATE_PC", "I_BOND_FAV",
+                  "I_BOND_BSV", "I_BOND_PURCH", "MARGIN", "AMORT_TYPE", "SEG_COMPANY", "SEG_AFFECTATION",
+                  "IMMOB_PC", "IMMOB_NEW_PC", "AMORT_SL", "BOND_REPO_REDEMP_AMT", "REPO_MARGIN",
+                  "CALIB_SPREAD_SL", "BOND_KEY", "INIT_BV_USED",
+                  "START_YR_STEP1", "END_YR_STEP1", "COUPON_AMT_STEP1", "START_YR_STEP2", "END_YR_STEP2",
+                  "COUPON_AMT_STEP2", "START_YR_STEP3", "END_YR_STEP3", "COUPON_AMT_STEP3", "START_YR_STEP4",
+                  "END_YR_STEP4", "COUPON_AMT_STEP4", "START_YR_STEP5", "END_YR_STEP5", "COUPON_AMT_STEP5"]
+    b4k = b4.select(*[c for c in bonds_keep if c in b4.columns])
+    b4k = b4k.drop("SEGMENT_NO")
+    b4k = b4k.filter(F.col("ASSET_TYPE") != -1)
+    b4k = sh.add_row_number(b4k, "SEGMENT_NO")
+
+    if tab_descr == "BASE":
+        b4k.createOrReplaceTempView(f"ASSETS_BONDS_IND_{thisrun_entity_id}_{tab_descr}_{yyyyqq}")
+
+    _write_fac(b4k, b4k.columns, "54 Bonds Data",
+               f"{out_dir}/ASSETS_BONDS_IND_{thisrun_entity_id}_{tab_descr}_{yyyyqq}.fac")
+
+    # BONDS grouped
+    grp_keys = ["ASSET_TYPE", "POOL", "CATEGORY", "REDEMP_YEAR", "RATINGCLASS", "ECONOMY", "EQUIT_NAME",
+                "AMORT_TYPE", "COUPON_FREQ", "ASSET_SCALAR", "CALIB_SPREAD_SL",
+                "START_YR_STEP1", "END_YR_STEP1", "START_YR_STEP2", "END_YR_STEP2", "START_YR_STEP3",
+                "END_YR_STEP3", "START_YR_STEP4", "END_YR_STEP4", "START_YR_STEP5", "END_YR_STEP5", "SP_CODE"]
+    bg = b4.groupBy(*grp_keys).agg(
+        F.round(F.sum(F.col("REDEMP_MONTH") * F.col("REDEMP_AMT")) / F.sum("REDEMP_AMT")).alias("REDEMP_MONTH"),
+        F.round(F.avg("REDEMP_DAY")).alias("REDEMP_DAY"),
+        F.round(F.sum("COUPON_AMT"), 5).alias("COUPON_AMT"), F.round(F.sum("REDEMP_AMT"), 3).alias("REDEMP_AMT"),
+        F.avg("K").alias("K"), F.avg("P").alias("P"), F.avg("DEF_PROB").alias("DEF_PROB"),
+        F.avg("FACE_VALUE").alias("FACE_VALUE"), F.avg("IL_ZCB_LAG").alias("IL_ZCB_LAG"),
+        F.avg("DEFL_PRO_IND").alias("DEFL_PRO_IND"), F.sum("BOND_MV").alias("BOND_MV"),
+        F.round(F.avg("LAST_COUPON_RATE"), 4).alias("LAST_COUPON_RATE"), F.sum("IMPAIRMENT").alias("IMPAIRMENT"),
+        F.round(F.avg("AMORT_RATE_PC"), 6).alias("AMORT_RATE_PC"), F.round(F.avg("INIT_BV_USED")).alias("INIT_BV_USED"),
+        F.avg("IMMOB_NEW_PC").alias("IMMOB_NEW_PC"), F.avg("IMMOB_PC").alias("IMMOB_PC"),
+        F.sum("I_BOND_PURCH").alias("I_BOND_PURCH"), F.sum("I_BOND_BSV").alias("I_BOND_BSV"),
+        F.sum("I_BOND_FAV").alias("I_BOND_FAV"), F.avg("MARGIN").alias("MARGIN"),
+        F.sum("BOND_REPO_REDEMP_AMT").alias("BOND_REPO_REDEMP_AMT"), F.avg("REPO_MARGIN").alias("REPO_MARGIN"),
+        F.avg("AMORT_SL").alias("AMORT_SL"),
+        *[F.sum(f"COUPON_AMT_STEP{s}").alias(f"COUPON_AMT_STEP{s}") for s in range(1, 6)],
+    ).orderBy(*grp_keys)
+
+    bg = bg.orderBy(
+    "POOL",
+    "CATEGORY",
+    "REDEMP_YEAR",
+    "RATINGCLASS",
+    "ASSET_TYPE"
+    )
+    
+    bg = bg.filter(F.col("ASSET_TYPE") != -1)
+    if tab_descr == "BASE":
+        bg.createOrReplaceTempView(f"ASSETS_BONDS_GRP_{thisrun_entity_id}_{tab_descr}_{yyyyqq}")
+
+    bg = sh.add_row_number(bg, "SEGMENT_NO")
+    _write_fac(bg, ["SEGMENT_NO"] + [c for c in bg.columns if c != "SEGMENT_NO"], "51 Bonds Data",
+               f"{out_dir}/ASSETS_BONDS_GRP_{thisrun_entity_id}_{tab_descr}_{yyyyqq}.fac")
+
+    # ===================== EQUITY =====================
+    e = sh.add_row_number(dcs_equit, "SEGMENT_NO")
+    e = e.withColumn("SP_CODE", F.lit(1)).withColumn("POOL", F.col("Pool index")).withColumn("ASSET", _q("Asset_name")).withColumn("ECONOMY", F.lit("EUR"))
+    e = e.withColumn(
+        "NAME",
+        F.when(F.col("Asset sub-type") == "Shares", F.lit("SHARES"))
+         .when(F.col("Asset sub-type") == "Sicafi", F.lit("SICAFI"))
+         .when(F.col("Asset sub-type") == "Investment funds - Bonds", F.lit("INV_FUNDS_BONDS"))
+         .when(F.col("Asset sub-type") == "Investment funds - Shares", F.lit("INV_FUNDS_SHARES"))
+         .when(F.col("Asset sub-type") == "Buildings", F.lit("PROPERTY"))
+         .otherwise(F.lit("Non-recognized")),
+    )
+    e = e.withColumn(
+        "CATEGORY",
+        F.when(F.col("NAME").isin("SHARES", "SICAFI", "INV_FUNDS_BONDS", "INV_FUNDS_SHARES"), F.lit(1))
+         .when(F.col("NAME") == "PROPERTY", F.lit(2)).otherwise(F.lit(0)),
+    )
+    e = e.withColumn("ASSET_TYPE", F.lit(20))
+    pos = F.col("Base_exchange_rate") > 0
+    e = e.withColumn("I_EQUITY_MV", F.when(pos, F.col("Dirty_market_value") / F.col("Base_exchange_rate") * F.col("Exchange_rate")))
+    e = e.withColumn("I_EQUITY_FAV", F.when(pos, F.col("Clean_accounting_value") / F.col("Base_exchange_rate") * F.col("Exchange_rate")))
+    e = e.withColumn("I_EQUITY_MV", F.when(sh.nz(F.col("I_EQUITY_MV")) == 0, F.lit(0.000001)).otherwise(F.col("I_EQUITY_MV")))
+    e = e.withColumn("I_EQUITY_FAV", F.when(sh.nz(F.col("I_EQUITY_FAV")) == 0, F.lit(0.000001)).otherwise(F.col("I_EQUITY_FAV")))
+    e = e.withColumn("I_EQUITY_PURCH", F.col("I_EQUITY_FAV"))
+    e = e.withColumn("ASSET_SCALAR", F.lit(1)).withColumn("EQUITY_PROPN_IMPAIRED_BV_PC", F.lit(0)).withColumn("EQUIT_MTM_SL", F.lit(0))
+    prm_eq = spark.table("REF_PRM_PRM_EQUITY_IMPAIRMENT_PROPHET").select(
+        "NAME", "EQUITY_CORRELATION_PC", "EQUITY_IMPAIRMENT_PC", "EQUITY_VARIANCE_PC")
+    e = e.join(prm_eq, "NAME", "left")
+    e_excl = (
+        F.when(F.col("Base_Exchange_Rate") == 0, F.lit("Base Exchange Rate"))
+         .when((F.col("Clean_accounting_value") == 0) & (F.col("Dirty_market_value") == 0), F.lit("Clean Accounting Value / Dirty Market Value"))
+    )
+
+    e2 = e.withColumn("EXCLUSION_REASON", e_excl).withColumn(
+        "EXCLUSION_FLAG", F.when(F.col("EXCLUSION_REASON").isNotNull(), F.lit("Y")).otherwise(F.lit("")))
+    e3 = e2.where(F.col("EXCLUSION_FLAG") != "Y").orderBy("POOL", "CATEGORY")
+    eq_keep = ["SEGMENT_NO", "SP_CODE", "CATEGORY", "POOL", "ASSET", "ECONOMY", "NAME", "ASSET_TYPE",
+               "I_EQUITY_MV", "I_EQUITY_FAV", "I_EQUITY_PURCH", "ASSET_SCALAR", "EQUITY_CORRELATION_PC",
+               "EQUITY_IMPAIRMENT_PC", "EQUITY_VARIANCE_PC", "EQUITY_PROPN_IMPAIRED_BV_PC", "EQUIT_MTM_SL"]
+    e3 = sh.add_row_number(e3, "SEGMENT_NO")
+
+    _write_fac(e3, [c for c in eq_keep if c in e3.columns], "16 Equities Data",
+               f"{out_dir}/ASSETS_EQUITY_IND_{thisrun_entity_id}_{tab_descr}_{yyyyqq}.fac")
+
+    eg = e3.groupBy("POOL", "CATEGORY", "NAME", "ECONOMY", "ASSET_SCALAR", "SP_CODE", "ASSET_TYPE").agg(
+        F.sum("I_EQUITY_MV").alias("I_EQUITY_MV"), F.sum("I_EQUITY_FAV").alias("I_EQUITY_FAV"),
+        F.sum("I_EQUITY_PURCH").alias("I_EQUITY_PURCH"), F.avg("EQUITY_CORRELATION_PC").alias("EQUITY_CORRELATION_PC"),
+        F.avg("EQUITY_IMPAIRMENT_PC").alias("EQUITY_IMPAIRMENT_PC"), F.avg("EQUITY_VARIANCE_PC").alias("EQUITY_VARIANCE_PC"),
+        (F.sum(F.col("EQUITY_PROPN_IMPAIRED_BV_PC") * F.col("I_EQUITY_FAV")) / F.sum("I_EQUITY_FAV")).alias("EQUITY_PROPN_IMPAIRED_BV_PC"),
+        F.avg("EQUIT_MTM_SL").alias("EQUIT_MTM_SL"),
+    )
+
+    if tab_descr == "BASE":
+        eg.createOrReplaceTempView(f"ASSETS_EQUITY_GRP_{thisrun_entity_id}_{tab_descr}_{yyyyqq}")
+
+    eg = sh.add_row_number(eg, "SEGMENT_NO")
+
+    eg = kill_plan(eg)
+
+    _write_fac(eg, ["SEGMENT_NO"] + [c for c in eg.columns if c != "SEGMENT_NO"], "15 Equities Data",
+               f"{out_dir}/ASSETS_EQUITY_GRP_{thisrun_entity_id}_{tab_descr}_{yyyyqq}.fac")
+
+    # ===================== MORTGAGES (Policy Loans) =====================
+
+    if tab_descr == "BASE":
+        dcs_mortg.createOrReplaceTempView(f"ASSETS_MORTGAGE_ALL_{thisrun_entity_id}_{tab_descr}_{yyyyqq}")
+
+
+    m = sh.add_row_number(dcs_mortg, "SEGMENT_NO")
+    m = m.withColumn("POOL", F.col("Pool index")).withColumn("SP_CODE", F.lit(1)).withColumn("ECONOMY", F.lit("EUR"))
+    m = m.withColumn("CATEGORY", F.lit(2)).withColumn("ASSET_TYPE", F.lit(21))
+    m = m.withColumn("SHIFT_ASSET_REDEMP_DATE", F.add_months(F.col("Asset_redemption_date"), -shift))
+    # m = m.withColumn("_USE_REDEMP", F.col("SHIFT_ASSET_REDEMP_DATE") < shift_end_date)
+    # m = m.withColumn("REDEMP_MONTH", F.when(F.col("_USE_REDEMP"), F.month("SHIFT_ASSET_REDEMP_DATE")).otherwise(F.month(shift_end_date)))
+    # m = m.withColumn("REDEMP_YEAR", F.when(F.col("_USE_REDEMP"), F.year("SHIFT_ASSET_REDEMP_DATE")).otherwise(F.year(shift_end_date)))
+
+    m = m.withColumn(
+        "_USE_REDEMP",
+        F.col("SHIFT_ASSET_REDEMP_DATE").isNotNull() &
+        (F.col("SHIFT_ASSET_REDEMP_DATE") < shift_end_date)
+    )
+
+    m = m.withColumn(
+        "REDEMP_MONTH",
+        F.when(F.col("SHIFT_ASSET_REDEMP_DATE").isNull(), None)
+        .when(F.col("_USE_REDEMP"), F.month("SHIFT_ASSET_REDEMP_DATE"))
+        .otherwise(F.month(shift_end_date))
+    )
+
+    m = m.withColumn(
+        "REDEMP_YEAR",
+        F.when(F.col("SHIFT_ASSET_REDEMP_DATE").isNull(), None)
+        .when(F.col("_USE_REDEMP"), F.year("SHIFT_ASSET_REDEMP_DATE"))
+        .otherwise(F.year(shift_end_date))   # <-- valid dates > 2075 become 2075
+    )
+
+    m = m.filter(F.col("REDEMP_YEAR").isNotNull())
+
+    m = m.withColumn("ASSET_SCALAR", F.lit(1)).withColumn("LOAN_BAL_OS", F.col("Clean_accounting_value"))
+    m = m.withColumn("REALISE_PRIORITY", F.lit(1)).withColumn("MORT_RATE_PC", F.col("Next_coupon_value"))
+    m = m.withColumn("SCHPAY_CALC_MONTH", F.col("REDEMP_MONTH")).withColumn("SCHPAY_CALC_YEAR", F.col("REDEMP_YEAR"))
+    m = m.withColumn("SCHED_PAYT", F.lit(0)).withColumn("VAL_SWITCH", F.lit(2)).withColumn("FIXED_RATE_SWITCH", F.lit(1))
+    m = m.withColumn("REPAY_TYPE", F.lit(2)).withColumn("RESET_PERIOD", F.lit(0))
+    m = m.withColumn("ORIG_TERM_Y", F.col("REDEMP_YEAR") - F.lit(rd.year))
+    m = m.withColumn("GUAR_PER_M", F.lit(0)).withColumn("CAP_PC", F.lit(0)).withColumn("FLOOR_PC", F.lit(0))
+    m = m.withColumn("SPREAD_BAND", F.lit(0)).withColumn("PREPAYMENT_METHOD", F.lit(2)).withColumn("PREPAY_PEN_FLAG", F.lit(0))
+    m = m.withColumn("PREPAY_RED_TRM_PN", F.lit(0)).withColumn("AMORT_TYPE", F.lit(3)).withColumn("AMORT_RATE_PC", F.lit(0)).withColumn("POL_ADV_IND", F.lit(1))
+    mort_keep = ["SEGMENT_NO", "POOL", "SP_CODE", "ECONOMY", "CATEGORY", "ASSET_TYPE", "REDEMP_MONTH",
+                 "REDEMP_YEAR", "ASSET_SCALAR", "LOAN_BAL_OS", "REALISE_PRIORITY", "MORT_RATE_PC",
+                 "SCHPAY_CALC_MONTH", "SCHPAY_CALC_YEAR", "SCHED_PAYT", "VAL_SWITCH", "FIXED_RATE_SWITCH",
+                 "REPAY_TYPE", "RESET_PERIOD", "ORIG_TERM_Y", "GUAR_PER_M", "CAP_PC", "FLOOR_PC",
+                 "SPREAD_BAND", "PREPAYMENT_METHOD", "PREPAY_PEN_FLAG", "PREPAY_RED_TRM_PN", "AMORT_TYPE",
+                 "AMORT_RATE_PC", "POL_ADV_IND"]
+    mk = m.select(*[c for c in mort_keep if c in m.columns])
+    _write_fac(mk, mk.columns, "29 Mortgages Data",
+               f"{out_dir}/ASSETS_MORTGAGES_IND_{thisrun_entity_id}_{tab_descr}_{yyyyqq}.fac")
+
+    mg = m.groupBy("POOL", "CATEGORY", "ECONOMY", "REDEMP_YEAR", "VAL_SWITCH", "REPAY_TYPE", "POL_ADV_IND",
+                   (F.round(F.col("MORT_RATE_PC") * 2) / 2).alias("GRP_MORT_RATE_PC"), "SP_CODE", "ASSET_TYPE", "ASSET_SCALAR").agg(
+        F.round(F.avg("REDEMP_MONTH")).alias("REDEMP_MONTH"), F.sum("LOAN_BAL_OS").alias("LOAN_BAL_OS"),
+        F.avg("REALISE_PRIORITY").alias("REALISE_PRIORITY"), F.avg("MORT_RATE_PC").alias("MORT_RATE_PC"),
+        F.round(F.avg("REDEMP_MONTH")).alias("SCHPAY_CALC_MONTH"), F.first("REDEMP_YEAR").alias("SCHPAY_CALC_YEAR"),
+        F.avg("SCHED_PAYT").alias("SCHED_PAYT"), F.avg("FIXED_RATE_SWITCH").alias("FIXED_RATE_SWITCH"),
+        F.avg("RESET_PERIOD").alias("RESET_PERIOD"), F.avg("ORIG_TERM_Y").alias("ORIG_TERM_Y"),
+        F.avg("GUAR_PER_M").alias("GUAR_PER_M"), F.avg("CAP_PC").alias("CAP_PC"), F.avg("FLOOR_PC").alias("FLOOR_PC"),
+        F.avg("SPREAD_BAND").alias("SPREAD_BAND"), F.avg("PREPAYMENT_METHOD").alias("PREPAYMENT_METHOD"),
+        F.avg("PREPAY_RED_TRM_PN").alias("PREPAY_RED_TRM_PN"), F.avg("PREPAY_PEN_FLAG").alias("PREPAY_PEN_FLAG"),
+        F.avg("AMORT_TYPE").alias("AMORT_TYPE"), F.avg("AMORT_RATE_PC").alias("AMORT_RATE_PC"),
+    )
+
+    if tab_descr == "BASE":
+        mg.createOrReplaceTempView(f"ASSETS_MORTGAGES_GRP_{thisrun_entity_id}_{tab_descr}_{yyyyqq}")
+
+
+    mg = sh.add_row_number(mg, "SEGMENT_NO")
+    mg = kill_plan(mg)
+    _write_fac(mg, ["SEGMENT_NO"] + [c for c in mg.columns if c != "SEGMENT_NO"], "30 Mortgages Data",
+               f"{out_dir}/ASSETS_MORTGAGES_GRP_{thisrun_entity_id}_{tab_descr}_{yyyyqq}.fac")
+
+    # ===================== EXCLUSION export =====================
+    exc_cols = ["EXCLUSION_FLAG", "EXCLUSION_REASON", "Input_Data_Type", "Instrument", "Company",
+                "ALM_Segment", "Asset_Name", "Entry_Life", "Dirty_Market_Value", "Clean_Accounting_Value",
+                "Asset_Redemption_Date"]
+    def _exc(df):
+        return df.where(F.col("EXCLUSION_FLAG") == "Y").select(*[c for c in exc_cols if c in df.columns])
+    exclusion = _exc(dcs_exclu)
+    for part in (b2, e2):
+        exclusion = exclusion.unionByName(_exc(part), allowMissingColumns=True)
+    write_excel(exclusion, f"{exc_dir}/EXCLUSION_{tab_descr}.xlsx", "ASSETS_EXCLUSION")
+
+
+def step_15_assets_fac_tables():
+    # Step 1: list of DCS_* scenario tables present in ENT_C_A
+
+    df_ENT_C_A_TABLE = spark.table("df_ENT_C_A_TABLE")
+    list_ENT_C_A_TABLE = []
+    for row in df_ENT_C_A_TABLE.select("ENT_C_A_NAME").collect():
+        list_ENT_C_A_TABLE.append(row["ENT_C_A_NAME"])
+
+    fac_list = []
+    # for tbl in ctx.list_lib_tables("ENT_C_A"):
+    for tbl in list_ENT_C_A_TABLE:
+        up = tbl.upper()
+        if up.startswith("ENT_C_A_DCS_"):
+            descr = up[12:]
+            if descr == "BASE" or descr[:4] == "SHCK":
+                fac_descr = descr
+            else:
+                fac_descr = "SCR_" + descr
+            fac_list.append((up, fac_descr))
+    repo_overview = _import_repo_data()
+    for in_dcs, tab_descr in fac_list:
+        # Materialize this scenario once so the ~7 collects inside _create_fac_tables
+        # don't re-execute the whole upstream pipeline (incl. step 10's pandas round-trip).
+        # _m = kill_plan(read_lib(ctx, "ENT_C_A", in_dcs))
+        # write_lib(ctx, "ENT_C_A", in_dcs, _m)
+        print("in_dcs",in_dcs)
+        try:
+            _m = kill_plan(spark.table(f"{in_dcs}"))
+            _m.createOrReplaceTempView(f"{in_dcs}")
+            _create_fac_tables(in_dcs, tab_descr, repo_overview)
+            _m.unpersist()
+        except:
+            print("failed to create fac table for :",in_dcs)
+    # free memory before the next scenario
+    # SAS also explicitly calls the BASE scenario
+    if not any(t[0] == "ENT_C_A_DCS_BASE" for t in fac_list):
+        _create_fac_tables("ENT_C_A_DCS_BASE", "BASE", repo_overview)
