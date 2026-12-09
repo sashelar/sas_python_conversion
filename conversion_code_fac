@@ -1,178 +1,4 @@
 """
-fac_prep.py
-
-Reads Prophet .fac files and prepares them for DataFrameComparator: fixes the two
-format gaps between the SAS writer and the Python writer, and builds ROW_KEY.
-
-The two gaps found on the 2025Q4 files
--------------------------------------
-1. BOND_KEY in the Python file carries a float suffix: 'Fin_6418557.0' where SAS
-   wrote 'Fin_6418557'. Nothing joined on BOND_KEY before this is stripped.
-2. SAS wrote every number with BEST12. (the most precise form that fits 12
-   characters: 1000549.7082). The Python writer emits full double precision
-   (1000549.7081937352), so 1,758 of 3,588 bond values looked different when
-   they are the same number.
-
-round_like_sas() rounds to what SAS would have written, so the comparator sees
-the real differences only. Note this is also worth fixing in the writer itself:
-Prophet reads these files, and the field widths are part of the format.
-
-Keys
-----
-BONDS      BOND_KEY + ASSET + POOL   unique in both files, all 3,752 rows match
-MORTGAGES  no asset identifier exists in the file, so LOAN_BAL_OS is needed:
-           LOAN_BAL_OS + ORIG_TERM_Y + REDEMP_MONTH + MORT_RATE_PC
-           (76 rows are exact duplicates within each file; see note below)
-EQUITY     no identifier key exists either: POOL + ASSET leaves 1,265 duplicate
-           rows in SAS. POOL + ASSET + I_EQUITY_FAV gets to 53 duplicates.
-           For EQUITY, compare per POOL + ASSET + NAME aggregates as well.
-
-SEGMENT_NO is never part of a key: it is a row number, renumbered 1..n by each
-writer, so row 1 is a different asset in each file.
-"""
-
-import csv
-import io
-import pandas as pd
-
-KEYS = {
-    "BONDS": ["BOND_KEY", "ASSET", "POOL"],
-    "MORTGAGES": ["LOAN_BAL_OS", "ORIG_TERM_Y", "REDEMP_MONTH", "MORT_RATE_PC"],
-    "EQUITY": ["POOL", "ASSET", "I_EQUITY_FAV"],
-}
-
-GROUP_KEYS = {                      # for the aggregate comparison
-    "BONDS": ["POOL", "ASSET"],
-    "MORTGAGES": ["POOL", "ORIG_TERM_Y", "REDEMP_MONTH"],
-    "EQUITY": ["POOL", "ASSET", "NAME"],
-}
-
-
-def read_fac(path, encoding="latin-1"):
-    """Parse a .fac file: a title line, the !2,... header, then *, data rows."""
-    with open(path, "r", encoding=encoding, newline="") as fh:
-        lines = fh.read().replace("\r\n", "\n").split("\n")
-
-    title, header, rows = lines[0].strip(), None, []
-    for line in lines[1:]:
-        if not line.strip():
-            continue
-        if line.startswith("!"):
-            header = [c.strip() for c in next(csv.reader(io.StringIO(line)))[1:]]
-        elif line.startswith("*"):
-            rows.append(next(csv.reader(io.StringIO(line)))[1:])
-
-    df = pd.DataFrame(rows, columns=header)
-    for c in df.columns:
-        text = df[c].str.strip()
-        numeric = pd.to_numeric(text, errors="coerce")
-        if numeric.notna().any() and numeric.notna().sum() == text.ne("").sum():
-            df[c] = numeric
-    return title, df
-
-
-def best12(value):
-    """What SAS's BEST12. format would have written for this number."""
-    if pd.isna(value):
-        return ""
-    for precision in range(12, 0, -1):
-        text = f"{value:.{precision}g}"
-        if len(text) <= 12:
-            return text
-    return f"{value:.1g}"
-
-
-def round_like_sas(df):
-    """Round numeric columns to the precision SAS wrote, and strip the float
-    suffix from BOND_KEY. Numbers stay numeric so the comparator can subtract."""
-    out = df.copy()
-    for c in out.columns:
-        if out[c].dtype.kind in "fiu":
-            out[c] = out[c].map(lambda v: float(best12(v)) if pd.notna(v) else v)
-        else:
-            out[c] = out[c].astype("string").str.strip()
-            if c == "BOND_KEY":
-                out[c] = out[c].str.replace(r"\.0$", "", regex=True)
-    return out
-
-
-def add_row_key(df, asset_class, out_column="ROW_KEY", sequence=False):
-    """Add the single key column the comparator joins on.
-
-    sequence=True appends an occurrence number inside each key group, so the key
-    is unique even where the file holds several rows that look the same. The rows
-    of a group are numbered after sorting on every numeric column, so both files
-    number them the same way. Needed for MORTGAGES (76 rows are exact duplicates
-    within each file) and for EQUITY (53)."""
-    key_columns = KEYS[asset_class]
-    missing = [c for c in key_columns if c not in df.columns]
-    if missing:
-        raise ValueError(f"{asset_class}: key columns not in the file: {missing}")
-
-    parts = []
-    for c in key_columns:
-        if df[c].dtype.kind in "fiu":
-            parts.append(df[c].map(lambda v: "~" if pd.isna(v) else best12(v)))
-        else:
-            parts.append(df[c].astype("string").str.strip().fillna("~").replace("", "~"))
-    out = df.copy()
-    out[out_column] = parts[0].str.cat(parts[1:], sep="|")
-
-    if sequence:
-        numeric = [c for c in out.columns
-                   if out[c].dtype.kind in "fiu" and c != "SEGMENT_NO"]
-        order = out.sort_values(numeric, kind="mergesort").index
-        occurrence = out.loc[order].groupby(out_column).cumcount() + 1
-        out[out_column] = out[out_column] + "#" + occurrence.reindex(out.index).astype(str)
-    return out
-
-
-def prepare(path, asset_class, sequence=False):
-    """read -> round -> key. Use on the SAS file and the Python file."""
-    _, df = read_fac(path)
-    df = round_like_sas(df)
-    return add_row_key(df, asset_class, sequence=sequence)
-
-
-def check_key(df, asset_class, label="file"):
-    """Report whether ROW_KEY identifies a row. Run on both sides first."""
-    total = len(df)
-    distinct = df["ROW_KEY"].nunique()
-    print(f"{label}: {total} rows, {distinct} distinct keys, {total - distinct} duplicate rows")
-    if total != distinct:
-        dup = df[df["ROW_KEY"].duplicated(keep=False)].sort_values("ROW_KEY")
-        print(dup[["ROW_KEY"] + GROUP_KEYS[asset_class]].head(6).to_string(index=False))
-    return {"rows": total, "distinct_keys": distinct, "duplicate_rows": total - distinct}
-
-
-# ---------------------------------------------------------------------------
-# Example usage with the comparator
-# ---------------------------------------------------------------------------
-if __name__ == "__main__":
-    import sys
-
-    asset_class = sys.argv[1] if len(sys.argv) > 1 else "BONDS"
-    base = "/home/claude/cmp_data/comparison_files"
-    name = f"ASSETS_{asset_class}_IND_BELINS_BASE_2025Q4.fac"
-
-    sas = prepare(f"{base}/sas/{name}", asset_class)
-    py = prepare(f"{base}/python/{name}", asset_class)
-
-    check_key(sas, asset_class, "SAS")
-    check_key(py, asset_class, "PY ")
-
-    # in Synapse: hand these to the comparator
-    # sas_sdf = spark.createDataFrame(sas.drop(columns=["SEGMENT_NO"]))
-    # py_sdf  = spark.createDataFrame(py.drop(columns=["SEGMENT_NO"]))
-    # DataFrameComparator(spark, sas_sdf, py_sdf, key_columns=["ROW_KEY"],
-    #                     df1_name=f"SAS_{asset_class}", df2_name=f"PY_{asset_class}",
-    #                     numeric_precision=4).compare()
-
-
-
-
------------------------------------------
-"""
 fac_keys.py
 
 Builds ROW_KEY on Spark DataFrames so DataFrameComparator can join SAS against
@@ -212,6 +38,11 @@ TIE_BREAK = {
     "EQUITY": ["I_EQUITY_MV", "I_EQUITY_FAV", "I_EQUITY_PURCH"],
 }
 
+# which key columns are numbers. Declared, not inferred from the schema, because
+# a .fac file read as CSV arrives with every column as a string.
+NUMERIC_KEY_COLUMNS = {"POOL", "LOAN_BAL_OS", "ORIG_TERM_Y", "REDEMP_MONTH",
+                       "MORT_RATE_PC", "I_EQUITY_FAV"}
+
 SCALE = 2          # decimals kept for amounts that sit in a key
 NULL_MARKER = "~"
 
@@ -219,15 +50,15 @@ NULL_MARKER = "~"
 def key_part(df, column):
     """One key column -> a string that looks the same on both sides.
 
-    Numbers go through decimal(38,2) so that 5, 5.0 and 5.00 all render as
-    '5.00' whatever the column's type is. Text is trimmed and stripped of the
-    double quotes that _q() puts around ASSET, SEG_COMPANY and SEG_AFFECTATION
-    in the DataFrame but that disappear once the .fac file is read back.
+    A numeric key column goes through decimal(38,2), so 5, 5.0, '5' and
+    '5.0000001' all render as '5.00' whether the column arrives as a double, a
+    bigint or a string. Text is trimmed and stripped of the double quotes that
+    _q() puts around ASSET, SEG_COMPANY and SEG_AFFECTATION in the DataFrame but
+    that disappear once the .fac file is read back.
     """
     data_type = df.schema[column].dataType.simpleString()
 
-    if (data_type in ("double", "float", "int", "bigint", "smallint", "tinyint")
-            or data_type.startswith("decimal")):
+    if column in NUMERIC_KEY_COLUMNS:
         part = F.col(column).cast(f"decimal(38,{SCALE})").cast("string")
     elif data_type in ("date", "timestamp"):
         part = F.date_format(F.col(column), "yyyy-MM-dd")
@@ -255,17 +86,33 @@ def add_row_key(df, asset_class, out_column="ROW_KEY", sequence=True):
     out = out.withColumn(out_column,
                          F.concat_ws("|", *[key_part(out, c) for c in key_columns]))
 
-    # number the rows a key cannot separate
+    # number the rows a key cannot separate. Ordered on the numeric value of the
+    # tie-break columns, so a string column does not sort differently per side.
     if sequence:
         order_by = [c for c in TIE_BREAK[asset_class] if c in out.columns]
         if order_by:
             window = (Window.partitionBy(out_column)
-                            .orderBy(*[F.col(c).asc_nulls_first() for c in order_by]))
+                            .orderBy(*[F.col(c).cast("double").asc_nulls_first()
+                                       for c in order_by]))
             out = out.withColumn("KEY_SEQ", F.row_number().over(window))
             out = out.withColumn(out_column,
                                  F.concat(F.col(out_column), F.lit("#"),
                                           F.col("KEY_SEQ").cast("string")))
     return out
+
+
+def key_diagnostics(df, asset_class, label="dataframe"):
+    """Print what the key columns actually contain. Run this on both sides when
+    nothing matches - it shows the type and a couple of raw values per column."""
+    print(f"--- {label} ({asset_class})")
+    for c in KEYS[asset_class]:
+        if c not in df.columns:
+            print(f"   {c:16} MISSING")
+            continue
+        dtype = df.schema[c].dataType.simpleString()
+        values = [r[0] for r in df.select(c).limit(3).collect()]
+        rendered = [r[0] for r in df.select(key_part(df, c)).limit(3).collect()]
+        print(f"   {c:16} {dtype:10} raw={values} -> key={rendered}")
 
 
 def compare_keys(df1, df2, label1="SAS", label2="PY", out_column="ROW_KEY", n=5):
