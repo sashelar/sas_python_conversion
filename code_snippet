@@ -1,15 +1,21 @@
-# Read raw file
-# Get lines as list
+import csv
+import io
+
 from pyspark.sql.functions import col
+
+
 def process_dcs_dataframes(raw_df):
     lines = [r.value for r in raw_df.collect()]
 
-    # Extract header
-    header = lines[1].replace("!2,", "").split(",")
+    # Extract header. csv.reader honours the quotes; [1:] drops the !2 marker.
+    header = next(csv.reader(io.StringIO(lines[1])))[1:]
+    header = [c.strip() for c in header]
 
-    # Extract data rows
+    # Extract data rows. Same parser, [1:] drops the * marker.
+    # split(",") breaks the 5 bonds whose name holds a comma, e.g.
+    # "NETHERLANDS 98/28 15-01 5,5%" -> one field too many.
     data = [
-        line.replace("*,", "").split(",")
+        next(csv.reader(io.StringIO(line)))[1:]
         for line in lines[2:]
         if line.startswith("*")
     ]
@@ -18,10 +24,16 @@ def process_dcs_dataframes(raw_df):
     df = spark.createDataFrame(data, header)
 
     string_cols = [
+        "ASSET",            # bond / fund name - text, was being cast to NULL
         "RATINGCLASS",
         "ECONOMY",
         "EQUIT_NAME",
         "NAME",
+        "BOND_KEY",
+        "ASSET_TYPE",
+        "AMORT_TYPE",
+        "SEG_COMPANY",
+        "SEG_AFFECTATION",
     ]
 
     numeric_cols = [c for c in df.columns if c not in string_cols]
