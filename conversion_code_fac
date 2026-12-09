@@ -235,17 +235,56 @@ def key_part(df, column):
     return F.coalesce(part, F.lit(NULL_MARKER))
 
 
-def add_row_key(df, asset_class, out_column="ROW_KEY", sequence=True):
+def detect_asset_class(df):
+    """Which of the three IND tables is this, judged on its own columns.
+    Returns the name, or None when it is none of them."""
+    for name, key_columns in KEYS.items():
+        if all(c in df.columns for c in key_columns):
+            return name
+    return None
+
+
+def probe(df, label="dataframe"):
+    """What a frame actually is. Run this first whenever a key fails."""
+    found = detect_asset_class(df)
+    print(f"--- {label}: {len(df.columns)} columns, looks like {found or 'NONE of BONDS/MORTGAGES/EQUITY'}")
+    for name, key_columns in KEYS.items():
+        state = ["+" + c if c in df.columns else "-" + c for c in key_columns]
+        print(f"   {name:10} {' '.join(state)}")
+    print(f"   columns: {list(df.columns)}")
+    return found
+
+
+def add_row_key(df, asset_class, out_column="ROW_KEY", sequence=True, strict=True):
     """Add ROW_KEY (and KEY_SEQ where needed). Run on the SAS side and the
-    PySpark side with the same arguments."""
+    PySpark side with the same arguments.
+
+    strict=True  the label has to be right: a mismatch raises and says what the
+                 frame really is.
+    strict=False trust the frame over the label and key it as what it is."""
+
+    if asset_class not in KEYS:
+        raise ValueError(f"asset_class must be one of {list(KEYS)}, got {asset_class!r}")
 
     key_columns = KEYS[asset_class]
     missing = [c for c in key_columns if c not in df.columns]
+
     if missing:
-        raise ValueError(
-            f"{asset_class}: key columns {missing} are not in this DataFrame. "
-            f"It needs {key_columns}. Columns present: {sorted(df.columns)[:12]}... "
-            f"(an _IND_ frame is expected here)")
+        found = detect_asset_class(df)
+        if found and not strict:
+            print(f"[fac_keys] labelled {asset_class} but the columns are {found}'s - keying it as {found}")
+            asset_class, key_columns, missing = found, KEYS[found], []
+        else:
+            detail = (f"its columns are {found}'s, so the label is on the wrong frame"
+                      if found else
+                      "it matches none of the three IND tables - wrong frame, or the "
+                      "reader gave it the wrong schema (the bonds .fac has 57 fields, "
+                      "not 56, when IMPAIRMENT is written)")
+            raise ValueError(
+                f"{asset_class}: {missing} not in this DataFrame; {detail}. "
+                f"{asset_class} needs {key_columns}. "
+                f"{len(df.columns)} columns present: {list(df.columns)[:15]}... "
+                f"Run probe(df, 'label') to see it all.")
 
     out = df
 
@@ -296,7 +335,9 @@ def compare_keys(df1, df2, label1="SAS", label2="PY", out_column="ROW_KEY", n=5)
 def key_diagnostics(df, asset_class, label="dataframe"):
     """Print the type and a couple of raw values per key column, with what each
     turns into in the key. Run on both sides when nothing matches."""
-    print(f"--- {label} ({asset_class})")
+    found = detect_asset_class(df)
+    note = "" if found == asset_class else f"  <-- these columns are {found or 'no known table'}'s"
+    print(f"--- {label} ({asset_class}){note}")
     for c in KEYS[asset_class]:
         if c not in df.columns:
             print(f"   {c:16} MISSING")
