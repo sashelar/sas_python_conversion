@@ -216,6 +216,27 @@ SCALE = 2          # decimals kept for amounts that sit in a key
 NULL_MARKER = "~"
 
 
+def key_part(df, column):
+    """One key column -> a string that looks the same on both sides.
+
+    Numbers go through decimal(38,2) so that 5, 5.0 and 5.00 all render as
+    '5.00' whatever the column's type is. Text is trimmed and stripped of the
+    double quotes that _q() puts around ASSET, SEG_COMPANY and SEG_AFFECTATION
+    in the DataFrame but that disappear once the .fac file is read back.
+    """
+    data_type = df.schema[column].dataType.simpleString()
+
+    if (data_type in ("double", "float", "int", "bigint", "smallint", "tinyint")
+            or data_type.startswith("decimal")):
+        part = F.col(column).cast(f"decimal(38,{SCALE})").cast("string")
+    elif data_type in ("date", "timestamp"):
+        part = F.date_format(F.col(column), "yyyy-MM-dd")
+    else:
+        part = F.trim(F.regexp_replace(F.col(column).cast("string"), r'^"|"$', ""))
+
+    return F.coalesce(part, F.lit(NULL_MARKER))
+
+
 def add_row_key(df, asset_class, out_column="ROW_KEY", sequence=True):
     """Add ROW_KEY (and KEY_SEQ where needed). Run on the SAS side and the
     PySpark side with the same arguments."""
@@ -227,25 +248,14 @@ def add_row_key(df, asset_class, out_column="ROW_KEY", sequence=True):
 
     out = df
 
-    # 1. the float suffix on BOND_KEY
+    # the float suffix on BOND_KEY: 'Fin_6418557.0' -> 'Fin_6418557'
     if "BOND_KEY" in out.columns:
         out = out.withColumn("BOND_KEY", F.regexp_replace(F.col("BOND_KEY"), r"\.0$", ""))
 
-    # 2. one string per key column, numbers rounded so both sides agree
-    parts = []
-    for c in key_columns:
-        data_type = out.schema[c].dataType.simpleString()
-        if data_type in ("double", "float") or data_type.startswith("decimal"):
-            part = F.round(F.col(c), SCALE).cast("string")
-        elif data_type in ("int", "bigint", "smallint", "tinyint"):
-            part = F.col(c).cast("string")
-        else:
-            part = F.trim(F.col(c).cast("string"))
-        parts.append(F.coalesce(part, F.lit(NULL_MARKER)))
+    out = out.withColumn(out_column,
+                         F.concat_ws("|", *[key_part(out, c) for c in key_columns]))
 
-    out = out.withColumn(out_column, F.concat_ws("|", *parts))
-
-    # 3. number the rows a key cannot separate
+    # number the rows a key cannot separate
     if sequence:
         order_by = [c for c in TIE_BREAK[asset_class] if c in out.columns]
         if order_by:
@@ -256,6 +266,22 @@ def add_row_key(df, asset_class, out_column="ROW_KEY", sequence=True):
                                  F.concat(F.col(out_column), F.lit("#"),
                                           F.col("KEY_SEQ").cast("string")))
     return out
+
+
+def compare_keys(df1, df2, label1="SAS", label2="PY", out_column="ROW_KEY", n=5):
+    """When nothing matches, look at the keys themselves before anything else."""
+    a = [r[0] for r in df1.select(out_column).limit(n).collect()]
+    b = [r[0] for r in df2.select(out_column).limit(n).collect()]
+    print(f"{label1} keys:")
+    for k in a:
+        print(f"   {k!r}")
+    print(f"{label2} keys:")
+    for k in b:
+        print(f"   {k!r}")
+    ka = {r[0] for r in df1.select(out_column).collect()}
+    kb = {r[0] for r in df2.select(out_column).collect()}
+    print(f"matched {len(ka & kb)} | only {label1} {len(ka - kb)} | only {label2} {len(kb - ka)}")
+    return ka, kb
 
 
 def check_row_key(df, label="dataframe", out_column="ROW_KEY", show=5):
